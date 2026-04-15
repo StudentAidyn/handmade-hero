@@ -127,7 +127,17 @@
     </Link>
   </ItemDefinitionGroup>
   <ItemGroup>
-    <ClCompile Include="CallSpace.cpp" />
+    <ClCompile Include="GekGo.cpp" />
+    <ClCompile Include="WIN32_GekGo.cpp" />
+  </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="constants.h" />
+    <ClInclude Include="GekGo.h" />
+    <ClInclude Include="resource.h" />
+    <ClInclude Include="WIN32_GekGo.h" />
+  </ItemGroup>
+  <ItemGroup>
+    <ResourceCompile Include="GekkGoEngine.rc" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets">
