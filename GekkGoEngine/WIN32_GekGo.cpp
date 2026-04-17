@@ -1,4 +1,4 @@
-#include "WIN32_GekGo.h"
+
 
 #include <windows.h>
 #include <stdint.h>
@@ -6,8 +6,7 @@
 #include <dsound.h>
 #include <math.h>
 
-#define Pi32 3.14159265359f
-
+#include "GekGo.h"
 #include "GekGo.cpp"
 
 struct offscreen_buffer
@@ -315,7 +314,7 @@ MainWindowCallback(HWND Window, UINT Message, WPARAM WParam, LPARAM LParam) {
 
 
 
-struct sound_output {
+struct win32_sound_output {
 	int SamplesPerSecond;
 	int ToneHz;
 	INT16 ToneVolume;
@@ -324,16 +323,47 @@ struct sound_output {
 	int BytesPerSample;
 	int SecondaryBufferSize;
 	float tSine;
+	int LatencySampleCount;
 };
 
-void
-FillSoundBuffer(sound_output* SoundOutput, DWORD ByteToLock, DWORD BytesToWrite) {
-
+internal void
+Win32ClearBuffer(win32_sound_output* SoundOutput)
+{
 	VOID* Region1;
 	DWORD Region1Size;
 	VOID* Region2;
 	DWORD Region2Size;
 
+	if (SUCCEEDED(GlobalSecondaryBuffer->Lock(
+		0, SoundOutput->SecondaryBufferSize,
+		&Region1, &Region1Size,
+		&Region2, &Region2Size,
+		0))) {
+		
+		UINT8* DestSample = (UINT8*)Region1;
+		for (DWORD ByteIndex = 0; ByteIndex < Region1Size; ByteIndex++) {
+
+			*DestSample++ = 0;
+		}
+
+		DestSample = (UINT8*)Region2;
+		for (DWORD ByteIndex = 0; ByteIndex < Region2Size; ByteIndex++) {
+
+			*DestSample++ = 0;
+		}
+
+		GlobalSecondaryBuffer->Unlock(Region1, Region1Size, Region2, Region2Size);
+	}
+}
+
+internal void
+Win32FillSoundBuffer(win32_sound_output* SoundOutput, DWORD ByteToLock, DWORD BytesToWrite,
+					game_sound_output_buffer *SoundBuffer) 
+{
+	VOID* Region1;
+	DWORD Region1Size;
+	VOID* Region2;
+	DWORD Region2Size;
 
 	if (SUCCEEDED(GlobalSecondaryBuffer->Lock(
 		ByteToLock,
@@ -342,41 +372,26 @@ FillSoundBuffer(sound_output* SoundOutput, DWORD ByteToLock, DWORD BytesToWrite)
 		&Region2, &Region2Size,
 		0))) {
 
-
 		DWORD Region1SampleCount = Region1Size / SoundOutput->BytesPerSample;
-		INT16* SampleOut = (INT16*)Region1;
-
+		INT16* DestSample = (INT16*)Region1;
+		INT16* SoundSample = SoundBuffer->Samples;
 		for (DWORD SampleIndex = 0; SampleIndex < Region1SampleCount; SampleIndex++) {
 
-			float SinValue = sinf(SoundOutput->tSine);
-			INT16 SampleValue = (INT16)(SinValue * SoundOutput->ToneVolume);
-
-			*SampleOut++ = SampleValue;
-			*SampleOut++ = SampleValue;
-
-			SoundOutput->tSine += 2.0f * Pi32 * 1.0f / (float)SoundOutput->WavePeriod;
+			*DestSample++ = *SoundSample++;
+			*DestSample++ = *SoundSample++;
 			SoundOutput->RunningSampleIndex++;
 		}
-
 
 		DWORD Region2SampleCount = Region2Size / SoundOutput->BytesPerSample;
-		SampleOut = (INT16*)Region2;
-
+		DestSample = (INT16*)Region2;
 		for (DWORD SampleIndex = 0; SampleIndex < Region2SampleCount; SampleIndex++) {
 
-			float SinValue = sinf(SoundOutput->tSine);
-			INT16 SampleValue = (INT16)(SinValue * SoundOutput->ToneVolume);
-
-			*SampleOut++ = SampleValue;
-			*SampleOut++ = SampleValue;
-
-			SoundOutput->tSine += 2.0f * Pi32 * 1.0f / (float)SoundOutput->WavePeriod;
+			*DestSample++ = *SoundSample++;
+			*DestSample++ = *SoundSample++;
 			SoundOutput->RunningSampleIndex++;
 		}
 
-
 		GlobalSecondaryBuffer->Unlock(Region1, Region1Size, Region2, Region2Size);
-
 	}
 	else {
 
@@ -433,7 +448,7 @@ int main() {
 			UINT8 OffsetMulti = 1;
 
 			// NOTE(Aidyn): This is our Sound Controls
-			sound_output SoundOutput = {};
+			win32_sound_output SoundOutput = {};
 
 			SoundOutput.SamplesPerSecond = 48000;
 			SoundOutput.ToneHz = 256;
@@ -442,12 +457,16 @@ int main() {
 			SoundOutput.WavePeriod = SoundOutput.SamplesPerSecond / SoundOutput.ToneHz;
 			SoundOutput.BytesPerSample = sizeof(UINT16) * 2;
 			SoundOutput.SecondaryBufferSize = SoundOutput.SamplesPerSecond * SoundOutput.BytesPerSample;
+			SoundOutput.LatencySampleCount = SoundOutput.SamplesPerSecond / 15;
 
 			InitSound(Window, SoundOutput.SamplesPerSecond, SoundOutput.SecondaryBufferSize);
-			FillSoundBuffer(&SoundOutput, 0, SoundOutput.SecondaryBufferSize);
+			Win32ClearBuffer(&SoundOutput);
 			GlobalSecondaryBuffer->Play(0, 0, DSBPLAY_LOOPING);
 
 			Running = true;
+			INT16* Samples = (INT16*)VirtualAlloc(0, SoundOutput.SecondaryBufferSize,
+				MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+
 			LARGE_INTEGER LastCounter;
 			QueryPerformanceCounter(&LastCounter);
 
@@ -535,26 +554,21 @@ int main() {
 					}
 				}
 
-				game_offscreen_buffer Buffer = {};
-				Buffer.Memory = GlobalBuffer.Memory;
-				Buffer.Width = GlobalBuffer.Width;
-				Buffer.Height = GlobalBuffer.Height;
-				Buffer.Pitch = GlobalBuffer.Pitch;
-				GameUpdateAndRender(&Buffer);
-
+				DWORD ByteToLock;
+				DWORD TargetCursor;
+				DWORD BytesToWrite;
 				DWORD PlayCursor;
 				DWORD WriteCursor;
-
-				// NOTE(Aidyn): This is the Sound Buffer Setup
+				bool SoundIsValid = false;
 				if (SUCCEEDED(GlobalSecondaryBuffer->GetCurrentPosition(&PlayCursor, &WriteCursor))) {
 
-					DWORD ByteToLock = (SoundOutput.RunningSampleIndex * SoundOutput.BytesPerSample) % SoundOutput.SecondaryBufferSize;
-					DWORD BytesToWrite;
-					if (ByteToLock == PlayCursor) {
+					ByteToLock = (SoundOutput.RunningSampleIndex * SoundOutput.BytesPerSample) % SoundOutput.SecondaryBufferSize;
+					TargetCursor =
+						((PlayCursor +
+							(SoundOutput.LatencySampleCount * SoundOutput.BytesPerSample)) %
+							SoundOutput.SecondaryBufferSize);
 
-						BytesToWrite = 0;
-					}
-					else if (ByteToLock > PlayCursor) {
+					if (ByteToLock > PlayCursor) {
 						BytesToWrite = SoundOutput.SecondaryBufferSize - ByteToLock;
 						BytesToWrite += PlayCursor;
 					}
@@ -562,11 +576,25 @@ int main() {
 						BytesToWrite = PlayCursor - ByteToLock;
 					}
 
-					FillSoundBuffer(&SoundOutput, ByteToLock, BytesToWrite);
-
+					SoundIsValid = true;
 				}
-				else {
 
+
+				game_sound_output_buffer SoundBuffer = {};
+				SoundBuffer.SamplesPerSecond = SoundOutput.SamplesPerSecond;
+				SoundBuffer.SampleCount = BytesToWrite / SoundOutput.BytesPerSample;
+				SoundBuffer.Samples = Samples;
+
+				game_offscreen_buffer ScreenBuffer = {};
+				ScreenBuffer.Memory = GlobalBuffer.Memory;
+				ScreenBuffer.Width = GlobalBuffer.Width;
+				ScreenBuffer.Height = GlobalBuffer.Height;
+				ScreenBuffer.Pitch = GlobalBuffer.Pitch;
+				GameUpdateAndRender(&ScreenBuffer, &SoundBuffer);
+
+				
+				if (SoundIsValid) {
+					Win32FillSoundBuffer(&SoundOutput, ByteToLock, BytesToWrite, &SoundBuffer);
 				}
 
 
